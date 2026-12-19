@@ -1,0 +1,5 @@
+O Leitor de Notícias junta as notícias dos sites que você escolher num só lugar.
+
+Cole o endereço de qualquer site de notícias e ele entra na sua lista — mesmo sites sem feed. Leia o texto completo dentro do aplicativo, ouça em voz alta em português, veja um resumo rápido, favorite, guarde para ler depois e compartilhe.
+
+Tem modo escuro, tamanho de letra ajustável, busca, atualização automática com aviso de notícias novas e importação/exportação da lista em OPML. Sem conta, sem anúncios e sem rastreamento: tudo fica no seu aparelho.

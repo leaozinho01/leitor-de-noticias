@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tema neutro: as cores reais são pintadas pelo código com a paleta do espaço.
+         forceDarkAllowed=false impede o telefone de escurecer por cima. -->
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowBackground">#FDFCFA</item>
+        <item name="android:statusBarColor">#FDFCFA</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

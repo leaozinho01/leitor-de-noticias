@@ -1,0 +1,1 @@
+Imagens das notícias na lista, no destaque e na leitura, mesmo quando o feed não traz imagem. No final de cada notícia, a fonte com o nome do site, o endereço original e botão para abrir no site.
