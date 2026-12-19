@@ -1,0 +1,5 @@
+News Reader brings together news from the websites you choose, all in one place.
+
+Paste the address of any news website and it joins your list — even websites without a feed. Read the full text inside the app, listen aloud in Portuguese, see a quick summary, favorite, save for later and share.
+
+It has dark mode, adjustable text size, search, automatic updates with new-article notifications, and OPML import/export of your list. No account, no ads and no tracking: everything stays on your device.
