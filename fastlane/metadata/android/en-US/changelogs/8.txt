@@ -1,0 +1,1 @@
+News images in the list, featured story and reader, even when the feed has no image. At the end of each article, the source with the website name, the original address and a button to open it on the website.
