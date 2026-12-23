@@ -15,6 +15,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 /** Motor de leitura: encontra feed RSS/Atom ou lê as manchetes da página. Sem bibliotecas externas. */
 public final class Engine {
     private Engine() {}
@@ -22,6 +25,7 @@ public final class Engine {
     public static final class Site {
         public String name, pageUrl, feedUrl, category;
         public boolean scrape;
+        public boolean wordpress;
         public long updatedAt;
         public Site(String n, String p, String f, boolean s) { name=n; pageUrl=p; feedUrl=f; scrape=s; category=""; }
     }
@@ -36,20 +40,31 @@ public final class Engine {
         public Site site; public List<Article> articles = new ArrayList<>();
     }
 
-    private static String fetch(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(15000); c.setReadTimeout(20000);
-        c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) LeitorDeNoticias/3.1");
-        c.setRequestProperty("Accept", "text/html,application/rss+xml,application/atom+xml,application/xml;q=0.9,*/*;q=0.8");
+    private static String fetch(String url) throws Exception { return fetch(url, 3_000_000); }
+
+    private static String fetch(String url, int maxBytes) throws Exception {
+        String current = url;
+        for (int redirect = 0; redirect < 6; redirect++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(current).openConnection();
+            c.setConnectTimeout(15000); c.setReadTimeout(20000);
+            c.setInstanceFollowRedirects(false);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) LeitorDeNoticias/3.2");
+        c.setRequestProperty("Accept", "text/html,application/json,application/rss+xml,application/atom+xml,application/xml;q=0.9,*/*;q=0.8");
         c.setRequestProperty("Accept-Encoding", "gzip");
-        int code = c.getResponseCode();
-        if (code >= 400) throw new Exception("HTTP " + code);
+            int code = c.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String location = c.getHeaderField("Location");
+                c.disconnect();
+                if (location == null || location.isEmpty()) throw new Exception("HTTP " + code);
+                current = new URL(new URL(current), location).toString();
+                continue;
+            }
+            if (code >= 400) throw new Exception("HTTP " + code);
         InputStream in = c.getInputStream();
         if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[8192]; int n, total = 0;
-        while ((n = in.read(buf)) > 0 && total < 3_000_000) { bos.write(buf, 0, n); total += n; }
+        while ((n = in.read(buf)) > 0 && total < maxBytes) { bos.write(buf, 0, n); total += n; }
         in.close();
         String ct = c.getContentType() == null ? "" : c.getContentType().toLowerCase();
         String charset = "UTF-8";
@@ -64,7 +79,9 @@ public final class Engine {
                 try { text = new String(bos.toByteArray(), Charset.forName(mm.group(1))); } catch (Exception ignored) {}
             }
         }
-        return text;
+            return text;
+        }
+        throw new Exception("Redirecionamentos demais");
     }
 
     public static String normalizeUrl(String raw) {
@@ -109,27 +126,236 @@ public final class Engine {
             }
         }
         if (feedUrl != null) {
-            if (!looksLikeFeed(text)) text = fetch(feedUrl);
-            found.site = new Site(siteName, url, feedUrl, false);
-            found.articles = parseFeed(text, siteName);
-            if (!found.articles.isEmpty()) { enrichImages(found.articles, 20); return found; }
+            try {
+                if (!looksLikeFeed(text)) text = fetch(feedUrl);
+                found.site = new Site(siteName, url, feedUrl, false);
+                found.articles = parseFeed(text, siteName);
+                if (!found.articles.isEmpty()) { enrichImages(found.articles, 20); return found; }
+            } catch (Exception ignored) { /* feed quebrado: tenta direto do site abaixo */ }
         }
+        // Sem feed (ou feed vazio/quebrado): puxa todas as notícias direto do site.
+        // WordPress: API do próprio site, até 500 mais recentes, com foto/resumo/horário real.
         found.site = new Site(siteName, url, "", true);
-        found.articles = scrapePage(text, url, siteName);
+        try {
+            found.articles = wordpressArticles(url, siteName, 500);
+            if (!found.articles.isEmpty()) {
+                found.site.wordpress = true;
+                enrichImages(found.articles, 12);
+                return found;
+            }
+        } catch (Exception ignored) { /* não é WordPress ou a API está bloqueada */ }
+        found.articles = scrapeSite(text, url, siteName, 10);
         if (found.articles.isEmpty()) throw new Exception("Não encontrei notícias nesse endereço.");
         enrichImages(found.articles, 20);
         return found;
     }
 
+    /** Atualização de rotina: traz as mais recentes (a mescla preserva as antigas guardadas). */
     public static List<Article> refresh(Site site) throws Exception {
-        List<Article> articles;
-        if (!site.scrape && site.feedUrl != null && !site.feedUrl.isEmpty()) {
-            articles = parseFeed(fetch(site.feedUrl), site.name);
-        } else {
-            articles = scrapePage(fetch(site.pageUrl), site.pageUrl, site.name);
+        Exception last = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                List<Article> articles;
+                if (!site.scrape && site.feedUrl != null && !site.feedUrl.isEmpty()) {
+                    articles = parseFeed(fetch(site.feedUrl), site.name);
+                    if (articles.isEmpty()) throw new Exception("Feed vazio");
+                } else {
+                    // Site sem feed: direto do site. WordPress primeiro (horário real,
+                    // foto e resumo); se falhar, lê as páginas do próprio site.
+                    try {
+                        articles = wordpressArticles(site.pageUrl, site.name, 100);
+                        if (articles.isEmpty()) throw new Exception("API vazia");
+                        site.wordpress = true;
+                    } catch (Exception wpError) {
+                        articles = scrapeSite(fetch(site.pageUrl), site.pageUrl, site.name, 3);
+                        if (articles.isEmpty()) throw wpError;
+                    }
+                }
+                enrichImages(articles, 12);
+                return articles;
+            } catch (Exception e) {
+                last = e;
+                if (attempt == 0) Thread.sleep(1200);
+            }
         }
-        enrichImages(articles, 12);
-        return articles;
+        throw last;
+    }
+
+    /**
+     * Notícias direto da API WordPress do próprio site (?rest_route=/wp/v2/posts),
+     * que funciona mesmo quando /feed/ e /wp-json/ estão bloqueados.
+     * Páginas de 100 buscadas em paralelo, até o limite pedido.
+     */
+    public static List<Article> wordpressArticles(String pageUrl, String siteName, int max) throws Exception {
+        URL base = new URL(normalizeUrl(pageUrl));
+        String root = base.getProtocol() + "://" + base.getHost() +
+            (base.getPort() > 0 ? ":" + base.getPort() : "") + "/";
+        int pages = Math.max(1, (max + 99) / 100);
+        final List<List<Article>> byPage = new ArrayList<>();
+        for (int i = 0; i < pages; i++) byPage.add(null);
+        final Exception[] failure = new Exception[1];
+        List<Thread> threads = new ArrayList<>();
+        for (int page = 1; page <= pages; page++) {
+            final int p = page;
+            Thread t = new Thread(() -> {
+                try {
+                    String api = root + "?rest_route=/wp/v2/posts&per_page=100&page=" + p +
+                        "&_fields=date,date_gmt,link,title,excerpt,_links,_embedded" +
+                        "&_embed=wp:featuredmedia";
+                    byPage.set(p - 1, parseWordpress(fetch(api, 4_000_000), siteName));
+                } catch (Exception e) {
+                    synchronized (failure) { if (failure[0] == null) failure[0] = e; }
+                }
+            });
+            threads.add(t);
+            t.start();
+        }
+        for (Thread t : threads) t.join(60_000);
+        Map<String, Article> map = new LinkedHashMap<>();
+        for (List<Article> list : byPage) {
+            if (list == null) continue;
+            for (Article a : list) if (!map.containsKey(a.link)) map.put(a.link, a);
+        }
+        if (map.isEmpty() && failure[0] != null) throw failure[0];
+        List<Article> out = new ArrayList<>(map.values());
+        return out.size() > max ? new ArrayList<>(out.subList(0, max)) : out;
+    }
+
+    static List<Article> parseWordpress(String json, String siteName) throws Exception {
+        List<Article> out = new ArrayList<>();
+        JSONArray posts = new JSONArray(json.trim());
+        for (int i = 0; i < posts.length(); i++) {
+            JSONObject post = posts.optJSONObject(i);
+            if (post == null) continue;
+            String title = clean(post.optJSONObject("title") == null ? "" :
+                post.optJSONObject("title").optString("rendered"));
+            String link = decode(post.optString("link")).trim();
+            if (title.isEmpty() || !link.startsWith("http")) continue;
+            String summary = clean(post.optJSONObject("excerpt") == null ? "" :
+                post.optJSONObject("excerpt").optString("rendered"));
+            summary = summary.replaceAll("\\s*\\[\u2026\\]\\s*$", "").replaceAll("\\s*\u2026\\s*$", "").trim();
+            if (summary.length() > 400) summary = summary.substring(0, 400).trim() + "…";
+            String gmt = post.optString("date_gmt").trim();
+            String date = !gmt.isEmpty() && !"0000-00-00T00:00:00".equals(gmt)
+                ? gmt + "Z" : post.optString("date").trim();
+            Article a = new Article(siteName, title, link, summary, date);
+            a.image = wordpressImage(post, link);
+            out.add(a);
+        }
+        return out;
+    }
+
+    private static String wordpressImage(JSONObject post, String link) {
+        try {
+            JSONObject embedded = post.optJSONObject("_embedded");
+            JSONArray media = embedded == null ? null : embedded.optJSONArray("wp:featuredmedia");
+            if (media == null || media.length() == 0) return "";
+            JSONObject first = media.optJSONObject(0);
+            if (first == null) return "";
+            JSONObject details = first.optJSONObject("media_details");
+            JSONObject sizes = details == null ? null : details.optJSONObject("sizes");
+            for (String size : new String[]{"medium_large", "large", "medium", "full"}) {
+                JSONObject s = sizes == null ? null : sizes.optJSONObject(size);
+                if (s != null) {
+                    String image = resolveImage(link, s.optString("source_url"));
+                    if (!image.isEmpty()) return image;
+                }
+            }
+            return resolveImage(link, first.optString("source_url"));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Lê as manchetes do próprio site seguindo a paginação ("próxima página"). */
+    public static List<Article> scrapeSite(String firstHtml, String base, String siteName,
+                                           int maxPages) throws Exception {
+        Map<String, Article> map = new LinkedHashMap<>();
+        String html = firstHtml;
+        String url = base;
+        java.util.Set<String> visited = new java.util.HashSet<>();
+        for (int page = 0; page < maxPages && html != null; page++) {
+            visited.add(url);
+            for (Article a : scrapePage(html, url, siteName)) {
+                if (!map.containsKey(a.link)) map.put(a.link, a);
+            }
+            if (map.size() >= 500) break;
+            String next = nextPageUrl(html, url);
+            if (next == null || visited.contains(next)) break;
+            url = next;
+            try { html = fetch(url); } catch (Exception e) { break; }
+        }
+        return new ArrayList<>(map.values());
+    }
+
+    private static String nextPageUrl(String html, String base) {
+        Matcher links = Pattern.compile("(?is)<a\s([^>]*)>(.*?)</a>").matcher(html);
+        String fallback = null;
+        while (links.find()) {
+            String attrs = links.group(1);
+            String rel = attr(attrs, "rel").toLowerCase();
+            String text = clean(links.group(2)).toLowerCase();
+            String href = attr(attrs, "href");
+            if (href.isEmpty()) continue;
+            boolean isNext = rel.contains("next") || text.equals("próxima") ||
+                text.equals("proxima") || text.startsWith("próxima página") ||
+                text.startsWith("proxima pagina") || text.equals("next") || text.equals("»");
+            if (!isNext) continue;
+            try {
+                String abs = new URL(new URL(base), decode(href)).toString();
+                if (rel.contains("next")) return abs;
+                if (fallback == null) fallback = abs;
+            } catch (Exception ignored) {}
+        }
+        Matcher linkTags = Pattern.compile("(?is)<link\s([^>]*)>").matcher(html);
+        while (linkTags.find()) {
+            String attrs = linkTags.group(1);
+            if (attr(attrs, "rel").toLowerCase().contains("next")) {
+                try { return new URL(new URL(base), decode(attr(attrs, "href"))).toString(); }
+                catch (Exception ignored) {}
+            }
+        }
+        return fallback;
+    }
+
+    /** Milissegundos da data da notícia (feed, WordPress ou ISO), ou 0 se não der para ler. */
+    public static long dateMillis(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return 0;
+        String value = raw.trim();
+        String[][] patterns = {
+            {"EEE, dd MMM yyyy HH:mm:ss Z", "US"},
+            {"EEE, dd MMM yyyy HH:mm:ss zzz", "US"},
+            {"EEE, dd MMM yyyy HH:mm Z", "US"},
+            {"yyyy-MM-dd'T'HH:mm:ss.SSSXXX", "US"},
+            {"yyyy-MM-dd'T'HH:mm:ssXXX", "US"},
+            {"yyyy-MM-dd'T'HH:mmXXX", "US"},
+            {"yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC"},
+            {"yyyy-MM-dd'T'HH:mm:ss", "BR"},
+            {"yyyy-MM-dd HH:mm:ss", "BR"},
+            {"yyyy-MM-dd", "BR"},
+        };
+        for (String[] p : patterns) {
+            try {
+                java.text.SimpleDateFormat f = new java.text.SimpleDateFormat(p[0], java.util.Locale.US);
+                f.setLenient(false);
+                if (p[1].equals("UTC")) f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                if (p[1].equals("BR")) f.setTimeZone(java.util.TimeZone.getTimeZone("America/Sao_Paulo"));
+                java.util.Date d = f.parse(value);
+                if (d != null) return d.getTime();
+            } catch (Exception ignored) {}
+        }
+        return 0;
+    }
+
+    /** Ordem de todas as listas: não lidas em cima, já lidas no fim da fila;
+     *  dentro de cada grupo, da mais nova para a mais antiga. */
+    public static void sortArticles(List<Article> list) {
+        java.util.Collections.sort(list, (a, b) -> {
+            if (a.read != b.read) return a.read ? 1 : -1;
+            long da = dateMillis(a.date), db = dateMillis(b.date);
+            if (da != db) return da > db ? -1 : 1;
+            return a.title.compareToIgnoreCase(b.title);
+        });
     }
 
     /** Completa imagens ausentes buscando a imagem principal da página da notícia. */
@@ -176,7 +402,7 @@ public final class Engine {
     public static List<Article> parseFeed(String xml, String siteName) {
         List<Article> out = new ArrayList<>();
         Matcher items = Pattern.compile("(?is)<(item|entry)[\\s>].*?</\\1>").matcher(xml);
-        while (items.find() && out.size() < 80) {
+        while (items.find() && out.size() < 200) {
             String block = items.group();
             String title = clean(tag(block, "title"));
             String link = clean(tag(block, "link"));

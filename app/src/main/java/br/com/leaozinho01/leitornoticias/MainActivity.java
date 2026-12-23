@@ -20,6 +20,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.speech.tts.TextToSpeech;
 import android.text.Editable;
 import android.text.InputType;
@@ -90,7 +92,7 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private final ExecutorService io = Executors.newFixedThreadPool(4);
     private final ExecutorService imageIo = Executors.newFixedThreadPool(3);
-    private final Map<String, Bitmap> imageCache = new HashMap<>();
+    private final Map<String, Bitmap> imageCache = new LinkedHashMap<>();
     private final Set<String> imageLookups = new HashSet<>();
     private final List<Runnable> pendingImageLookups = new ArrayList<>();
     private final Map<String, List<Object[]>> imageWaiters = new HashMap<>();
@@ -106,8 +108,16 @@ public class MainActivity extends Activity {
     private Engine.Article reading;    // notícia aberta (null = lista)
     private String editingSite;        // nome do site em edição
     private String removingSite;
-    private Engine.Found preview;      // prévia na aba Adicionar
     private String addError = "";
+    private int visibleLimit = 60;     // quantas notícias a lista mostra (botão Mostrar mais)
+    private long lastAutoAttempt = 0;
+    private final Handler periodic = new Handler(Looper.getMainLooper());
+    private final Runnable periodicRefresh = new Runnable() {
+        @Override public void run() {
+            maybeAutoRefresh();
+            periodic.postDelayed(this, 30 * 60_000L);
+        }
+    };
     private boolean busy = false;
     private TextToSpeech tts;
     private boolean speaking = false;
@@ -163,9 +173,17 @@ public class MainActivity extends Activity {
         scheduleAutoUpdate(this);
         render();
         maybeAutoRefresh();
+        periodic.postDelayed(periodicRefresh, 30 * 60_000L);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        // Voltou para o aplicativo: busca notícias novas sem esperar.
+        maybeAutoRefresh();
     }
 
     @Override protected void onDestroy() {
+        periodic.removeCallbacks(periodicRefresh);
         if (tts != null) { tts.stop(); tts.shutdown(); }
         super.onDestroy();
     }
@@ -201,6 +219,7 @@ public class MainActivity extends Activity {
                 Engine.Site s = new Engine.Site(o.optString("name"), o.optString("page"),
                     o.optString("feed"), o.optBoolean("scrape"));
                 s.category = o.optString("category");
+                s.wordpress = o.optBoolean("wp");
                 s.updatedAt = o.optLong("updated");
                 sites.add(s);
             }
@@ -219,6 +238,7 @@ public class MainActivity extends Activity {
                 articles.add(a);
             }
         } catch (Exception ignored) {}
+        Engine.sortArticles(articles);
     }
 
     private void saveData() {
@@ -226,7 +246,7 @@ public class MainActivity extends Activity {
             JSONArray sa = new JSONArray();
             for (Engine.Site s : sites) sa.put(new JSONObject()
                 .put("name", s.name).put("page", s.pageUrl).put("feed", s.feedUrl)
-                .put("scrape", s.scrape).put("category", s.category).put("updated", s.updatedAt));
+                .put("scrape", s.scrape).put("wp", s.wordpress).put("category", s.category).put("updated", s.updatedAt));
             JSONArray aa = new JSONArray();
             for (Engine.Article a : articles) aa.put(new JSONObject()
                 .put("site", a.site).put("title", a.title).put("link", a.link)
@@ -245,25 +265,38 @@ public class MainActivity extends Activity {
             Engine.Article old = byLink.get(f.link);
             if (old == null) { byLink.put(f.link, f); added++; }
             else {
+                // Atualiza os dados sem mexer em lida/favorita/salva/texto guardado.
                 old.title = f.title;
-                if (old.summary.isEmpty()) old.summary = f.summary;
-                if (old.image.isEmpty()) old.image = f.image;
-                if (old.date.isEmpty()) old.date = f.date;
+                if (!f.summary.isEmpty()) old.summary = f.summary;
+                if (!f.image.isEmpty() && old.image.isEmpty()) old.image = f.image;
+                if (!f.date.isEmpty()) old.date = f.date;
             }
         }
         List<Engine.Article> all = new ArrayList<>(byLink.values());
-        if (all.size() > 600) {
+        Engine.sortArticles(all);
+        if (all.size() > 8000) {
+            // Teto alto para caber todos os sites; saem primeiro as já lidas
+            // mais antigas. Favoritas e salvas nunca são apagadas aqui.
             List<Engine.Article> keep = new ArrayList<>();
             for (Engine.Article a : all) if (a.favorite || a.saved) keep.add(a);
             for (Engine.Article a : all) {
-                if (keep.size() >= 600) break;
+                if (keep.size() >= 8000) break;
                 if (!a.favorite && !a.saved) keep.add(a);
             }
             all = keep;
+            Engine.sortArticles(all);
         }
         articles = all;
         saveData();
         return added;
+    }
+
+    private boolean saveScheduled = false;
+    /** Salva agrupando várias mudanças seguidas (ex.: fotos encontradas). */
+    private void saveDataSoon() {
+        if (saveScheduled) return;
+        saveScheduled = true;
+        periodic.postDelayed(() -> { saveScheduled = false; saveData(); }, 2000);
     }
 
     private int unreadCount() {
@@ -374,7 +407,7 @@ public class MainActivity extends Activity {
                     }
                     if (!found.isEmpty()) {
                         a.image = found;
-                        saveData();
+                        saveDataSoon();
                     }
                     if (targets != null) {
                         for (Object[] target : targets) {
@@ -418,7 +451,13 @@ public class MainActivity extends Activity {
         io.execute(() -> {
             Bitmap bmp = downloadBitmap(url);
             if (bmp == null) return;
-            synchronized (imageCache) { imageCache.put(url, bmp); }
+            synchronized (imageCache) {
+                imageCache.put(url, bmp);
+                while (imageCache.size() > 60) {
+                    java.util.Iterator<String> it = imageCache.keySet().iterator();
+                    it.next(); it.remove();
+                }
+            }
             runOnUiThread(() -> {
                 if (url.equals(iv.getTag())) {
                     iv.setImageBitmap(bmp);
@@ -437,7 +476,7 @@ public class MainActivity extends Activity {
                 c.setConnectTimeout(10000);
                 c.setReadTimeout(15000);
                 c.setInstanceFollowRedirects(false);
-                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) LeitorDeNoticias/3.1");
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) LeitorDeNoticias/3.2");
                 c.setRequestProperty("Accept", "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8");
                 int code = c.getResponseCode();
                 if (code >= 300 && code < 400) {
@@ -566,7 +605,7 @@ public class MainActivity extends Activity {
                 cell.addView(badge, bl);
             }
             cell.setClickable(true);
-            cell.setOnClickListener(v -> { tab = index; render(); });
+            cell.setOnClickListener(v -> { tab = index; visibleLimit = 60; render(); });
             bottomBar.addView(cell, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
     }
@@ -706,7 +745,7 @@ public class MainActivity extends Activity {
             public void onTextChanged(CharSequence s, int a, int b, int c) {}
             public void afterTextChanged(Editable s) {
                 String q = s.toString();
-                if (!q.equals(query)) { query = q; render(); restoreSearchFocus(); }
+                if (!q.equals(query)) { query = q; visibleLimit = 60; render(); restoreSearchFocus(); }
             }
         });
         page.addView(search, lpMatch());
@@ -727,7 +766,7 @@ public class MainActivity extends Activity {
                 active ? pal.onInk : pal.text, active ? 0 : pal.border);
             chip.setTextSize(13);
             chip.setPadding(dp(14), dp(8), dp(14), dp(8));
-            chip.setOnClickListener(v -> { filter = f; render(); });
+            chip.setOnClickListener(v -> { filter = f; visibleLimit = 60; render(); });
             int w = label.length() * 8 + 40;
             if (chipRow == null || used + w > 340) {
                 chipRow = new LinearLayout(this);
@@ -742,7 +781,9 @@ public class MainActivity extends Activity {
             used += w;
         }
         if (unread > 0) {
-            TextView markAll = tv("✓✓ Marcar tudo como lido", 14, pal.secondary, true, false);
+            TextView markAll = tv(filter.equals("Todas") || filter.equals("Não lidas")
+                ? "✓✓ Marcar tudo como lido" : "✓✓ Marcar este site como lido",
+                14, pal.secondary, true, false);
             markAll.setPadding(0, dp(6), 0, dp(6));
             markAll.setClickable(true);
             markAll.setOnClickListener(v -> {
@@ -772,8 +813,18 @@ public class MainActivity extends Activity {
                 page.addView(featuredCard(visible.get(0)), lpMatch());
                 start = 1;
             }
-            for (int i = start; i < visible.size() && i < start + 120; i++) {
+            int shown = Math.min(visible.size(), start + visibleLimit);
+            for (int i = start; i < shown; i++) {
                 page.addView(articleRow(visible.get(i)), lpMatch());
+            }
+            if (shown < visible.size()) {
+                space(page, 16);
+                TextView more = pill("Mostrar mais notícias (" +
+                    (visible.size() - shown) + " restantes)", pal.ink, pal.onInk, 0);
+                more.setTextSize(15);
+                more.setPadding(dp(22), dp(13), dp(22), dp(13));
+                more.setOnClickListener(v -> { visibleLimit += 60; render(); });
+                page.addView(more, lpMatch());
             }
         }
         return page;
@@ -812,6 +863,7 @@ public class MainActivity extends Activity {
                     .toLowerCase(new Locale("pt", "BR")).contains(q)) continue;
             out.add(a);
         }
+        Engine.sortArticles(out);
         return out;
     }
 
@@ -852,22 +904,13 @@ public class MainActivity extends Activity {
     }
 
     private String relativeDate(String raw) {
-        if (raw == null || raw.isEmpty()) return "";
-        String[] patterns = {"EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz",
-            "yyyy-MM-dd'T'HH:mm:ssXXX", "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd HH:mm:ss"};
-        for (String p : patterns) {
-            try {
-                SimpleDateFormat f = new SimpleDateFormat(p, Locale.US);
-                Date d = f.parse(raw.trim());
-                if (d == null) continue;
-                long diff = System.currentTimeMillis() - d.getTime();
-                if (diff < 60_000) return "agora mesmo";
-                if (diff < 3_600_000) return "há " + (diff / 60_000) + " min";
-                if (diff < 86_400_000) return "há " + (diff / 3_600_000) + " h";
-                return new SimpleDateFormat("d 'de' MMM, HH:mm", new Locale("pt", "BR")).format(d);
-            } catch (Exception ignored) {}
-        }
-        return "";
+        long when = Engine.dateMillis(raw);
+        if (when <= 0) return "";
+        long diff = System.currentTimeMillis() - when;
+        if (diff < 60_000 && diff >= -60_000) return "agora mesmo";
+        if (diff >= 0 && diff < 3_600_000) return "há " + Math.max(1, diff / 60_000) + " min";
+        if (diff >= 0 && diff < 86_400_000) return "há " + (diff / 3_600_000) + " h";
+        return new SimpleDateFormat("d 'de' MMM, HH:mm", new Locale("pt", "BR")).format(new Date(when));
     }
 
     private LinearLayout featuredCard(Engine.Article a) {
@@ -983,7 +1026,7 @@ public class MainActivity extends Activity {
         page.addView(headerRow("Meus sites"), lpMatch());
         space(page, 8);
         page.addView(tv(sites.size() + (sites.size() == 1 ? " site" : " sites") +
-            " na sua lista. As notícias são buscadas todo dia e quando você toca em Atualizar.",
+            " na sua lista. As notícias novas são buscadas ao abrir o aplicativo, a cada 30 minutos e quando você toca em Atualizar.",
             14, pal.secondary, false, false), lpMatch());
         space(page, 20);
         if (sites.isEmpty()) {
@@ -1200,6 +1243,7 @@ public class MainActivity extends Activity {
             if (savedTab == 0 && a.favorite) list.add(a);
             if (savedTab == 1 && a.saved) list.add(a);
         }
+        Engine.sortArticles(list);
         if (list.isEmpty()) {
             page.addView(emptyState(savedTab == 0 ? "⭐" : "🔖",
                 savedTab == 0 ? "Nenhum favorito ainda" : "Nada para ler depois",
@@ -1217,33 +1261,31 @@ public class MainActivity extends Activity {
         LinearLayout page = page();
         page.addView(headerRow("Adicionar site"), lpMatch());
         space(page, 8);
-        page.addView(tv("Cole o endereço de qualquer site de notícias, como canaltech.com.br, e ele entra na sua lista.",
+        page.addView(tv("Cole o endereço de qualquer site de notícias, como canaltech.com.br. Ao adicionar, o aplicativo já puxa todas as notícias direto do site, mesmo se ele não tiver feed.",
             14, pal.secondary, false, false), lpMatch());
         space(page, 20);
         page.addView(tv("Endereço do site ou do feed", 14, pal.text, true, false), lpWrap());
         space(page, 8);
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setOrientation(LinearLayout.VERTICAL);
         EditText input = field("ex.: cnnbrasil.com.br", "");
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        row.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView searchBtn = pill("🔎 Procurar", pal.accent, pal.onAccent, 0);
-        LinearLayout.LayoutParams bl = lpWrap(); bl.leftMargin = dp(8);
+        row.addView(input, lpMatch());
+        space(row, 10);
+        TextView searchBtn = pill("Adicionar e puxar todas as notícias", pal.accent, pal.onAccent, 0);
+        searchBtn.setTextSize(16);
+        searchBtn.setPadding(dp(22), dp(14), dp(22), dp(14));
+        LinearLayout.LayoutParams bl = lpMatch();
         searchBtn.setOnClickListener(v -> {
             String url = input.getText().toString().trim();
             if (url.isEmpty()) { toast("Cole o endereço do site primeiro."); return; }
-            searchSite(url);
+            addSiteDirect(url, "", "");
         });
         row.addView(searchBtn, bl);
         page.addView(row, lpMatch());
         if (!addError.isEmpty()) {
             space(page, 10);
             page.addView(tv(addError, 14, pal.accent, false, false), lpMatch());
-        }
-        if (preview != null) {
-            space(page, 20);
-            page.addView(previewCard(preview), lpMatch());
         }
         space(page, 28);
         page.addView(tv("Sugestões para você", 24, pal.text, true, true), lpWrap());
@@ -1295,83 +1337,26 @@ public class MainActivity extends Activity {
         return card;
     }
 
-    private LinearLayout previewCard(Engine.Found found) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackground(shape(pal.surface, pal.border, 14));
-        card.addView(tv("ENCONTREI ESTE SITE", 12, pal.secondary, true, false), lpWrap());
-        space(card, 6);
-        card.addView(tv(found.site.name, 24, pal.text, true, true), lpWrap());
-        space(card, 4);
-        card.addView(tv(Engine.domainOf(found.site.pageUrl) + " · " +
-            found.articles.size() + " notícias recentes", 14, pal.secondary, false, false), lpWrap());
-        if (found.site.scrape) {
-            space(card, 10);
-            TextView note = tv("Esse site não tem feed, então vou ler as notícias direto da página dele.",
-                14, pal.text, false, false);
-            note.setPadding(dp(14), dp(12), dp(14), dp(12));
-            note.setBackground(shape(pal.surfaceAlt, 0, 12));
-            card.addView(note, lpMatch());
-        }
-        space(card, 12);
-        int shown = 0;
-        for (Engine.Article a : found.articles) {
-            if (shown++ >= 4) break;
-            TextView t = tv("📰  " + a.title, 14, pal.text, false, false);
-            t.setMaxLines(2);
-            card.addView(t, lpMatch());
-            space(card, 8);
-        }
-        space(card, 6);
-        if (alreadyAdded(found.site.name, found.site.pageUrl)) {
-            TextView note = tv("Esse site já está na sua lista.", 14, pal.secondary, true, false);
-            note.setPadding(dp(14), dp(12), dp(14), dp(12));
-            note.setBackground(shape(pal.surfaceAlt, 0, 12));
-            card.addView(note, lpMatch());
-        } else {
-            TextView add = pill("Adicionar " + found.site.name, pal.ink, pal.onInk, 0);
-            add.setTextSize(16);
-            add.setPadding(dp(24), dp(14), dp(24), dp(14));
-            add.setOnClickListener(v -> confirmAdd(found, ""));
-            card.addView(add, lpMatch());
-        }
-        return card;
-    }
-
-    private void searchSite(String url) {
-        if (busy) return;
-        busy = true; addError = ""; preview = null;
-        showLoading("Procurando as notícias desse site…");
+    private void addSiteDirect(String url, String name, String category) {
+        if (busy) { toast("Atualizando as notícias… tente de novo em instantes."); return; }
+        busy = true;
+        addError = "";
+        showLoading(name.isEmpty() ? "Adicionando e puxando todas as notícias…" :
+            "Adicionando " + name + "…");
         io.execute(() -> {
             try {
                 Engine.Found found = Engine.discover(url);
-                runOnUiThread(() -> { busy = false; hideLoading(); preview = found; render(); });
+                if (!name.isEmpty()) {
+                    found.site.name = name;
+                    for (Engine.Article a : found.articles) a.site = name;
+                }
+                found.site.category = category;
+                runOnUiThread(() -> { busy = false; hideLoading(); confirmAdd(found, category); });
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     busy = false; hideLoading();
                     addError = "Não consegui ler esse endereço. Confira se está certinho e tente de novo.";
                     render();
-                });
-            }
-        });
-    }
-
-    private void addSiteDirect(String url, String name, String category) {
-        if (busy) return;
-        busy = true;
-        showLoading("Adicionando " + name + "…");
-        io.execute(() -> {
-            try {
-                Engine.Found found = Engine.discover(url);
-                found.site.name = name;
-                found.site.category = category;
-                for (Engine.Article a : found.articles) a.site = name;
-                runOnUiThread(() -> { busy = false; hideLoading(); confirmAdd(found, category); });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    busy = false; hideLoading();
-                    toast("Não consegui adicionar o " + name + " agora. Tente de novo.");
                 });
             }
         });
@@ -1389,9 +1374,11 @@ public class MainActivity extends Activity {
                 mergeArticles(found.articles);
                 saveData();
                 toast(found.site.name + " adicionado! " + found.articles.size() + " notícias chegaram.");
+            } else {
+                toast(found.site.name + " já está na sua lista.");
             }
-            preview = null;
             filter = found.site.name;
+            visibleLimit = 60;
             tab = 0;
             render();
         }), 350);
@@ -1620,14 +1607,31 @@ public class MainActivity extends Activity {
                 if (status == TextToSpeech.SUCCESS) {
                     tts.setLanguage(new Locale("pt", "BR"));
                     speaking = true;
-                    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "noticia");
+                    speakInChunks(text);
                     if (reading != null) render();
                 } else toast("A voz não está disponível neste aparelho.");
             });
         } else {
             tts.setLanguage(new Locale("pt", "BR"));
             speaking = true;
-            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "noticia");
+            speakInChunks(text);
+        }
+    }
+
+    /** Lê textos longos em partes (a voz do Android tem limite por chamada). */
+    private void speakInChunks(String text) {
+        int start = 0;
+        boolean first = true;
+        while (start < text.length()) {
+            int end = Math.min(text.length(), start + 3000);
+            if (end < text.length()) {
+                int cut = Math.max(text.lastIndexOf(". ", end), text.lastIndexOf("\n", end));
+                if (cut > start + 500) end = cut + 1;
+            }
+            tts.speak(text.substring(start, end).trim(),
+                first ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD, null, "noticia");
+            first = false;
+            start = end;
         }
     }
 
@@ -1638,8 +1642,11 @@ public class MainActivity extends Activity {
 
     // ---------- Atualização ----------
     private void maybeAutoRefresh() {
-        long last = prefs.getLong("last_refresh", 0);
-        if (!sites.isEmpty() && System.currentTimeMillis() - last > 30 * 60_000L) {
+        // Ao abrir/voltar e a cada 30 minutos com o aplicativo aberto, sem esperar.
+        // A trava de 1 minuto só evita repetir a busca na mesma abertura.
+        long now = System.currentTimeMillis();
+        if (!sites.isEmpty() && !busy && now - lastAutoAttempt > 60_000L) {
+            lastAutoAttempt = now;
             refreshAll(false);
         }
     }
@@ -1653,24 +1660,24 @@ public class MainActivity extends Activity {
         if (announce) render();
         List<Engine.Site> snapshot = new ArrayList<>(sites);
         io.execute(() -> {
-            int added = 0; int failed = 0;
+            List<Engine.Article> fresh = new ArrayList<>();
+            int failed = 0;
             for (Engine.Site s : snapshot) {
                 try {
-                    List<Engine.Article> fresh = Engine.refresh(s);
-                    int[] count = new int[1];
-                    runOnUiThread(() -> count[0] = mergeArticles(fresh));
-                    Thread.sleep(60);
-                    added += count[0];
+                    fresh.addAll(Engine.refresh(s));
                     s.updatedAt = System.currentTimeMillis();
                 } catch (Exception e) { failed++; }
             }
-            int totalAdded = added; int totalFailed = failed;
+            int totalFailed = failed;
             runOnUiThread(() -> {
                 busy = false;
-                prefs.edit().putLong("last_refresh", System.currentTimeMillis()).apply();
+                int added = fresh.isEmpty() ? 0 : mergeArticles(fresh);
+                if (totalFailed < snapshot.size()) {
+                    prefs.edit().putLong("last_refresh", System.currentTimeMillis()).apply();
+                }
                 saveData();
                 if (announce) {
-                    if (totalAdded > 0) toast(totalAdded + " notícias novas chegaram!");
+                    if (added > 0) toast(added + " notícias novas chegaram!");
                     else if (totalFailed == snapshot.size()) toast("Os sites não responderam agora. As notícias guardadas continuam aqui.");
                     else toast("Tudo atualizado. Nenhuma notícia nova por enquanto.");
                 }
@@ -1680,7 +1687,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshSite(Engine.Site s) {
-        if (busy) return;
+        if (busy) { toast("Já estou atualizando… só um instante."); return; }
         busy = true;
         showLoading("Atualizando " + s.name + "…");
         io.execute(() -> {
@@ -1722,7 +1729,7 @@ public class MainActivity extends Activity {
         PendingIntent pi = PendingIntent.getBroadcast(context, 99, intent,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         am.setInexactRepeating(AlarmManager.RTC_WAKEUP,
-            System.currentTimeMillis() + 6 * 60 * 60_000L, 6 * 60 * 60_000L, pi);
+            System.currentTimeMillis() + 30 * 60_000L, AlarmManager.INTERVAL_HALF_HOUR, pi);
     }
 
     // ---------- OPML ----------

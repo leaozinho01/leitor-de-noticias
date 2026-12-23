@@ -16,9 +16,11 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 
-/** Atualização automática a cada 6 horas, com aviso quando chegam notícias novas. */
+/** Atualização automática a cada 30 minutos, com aviso quando chegam notícias novas. */
 public class UpdateReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
@@ -37,33 +39,70 @@ public class UpdateReceiver extends BroadcastReceiver {
         JSONArray sitesArr = new JSONArray(prefs.getString("sites", "[]"));
         JSONArray articlesArr = new JSONArray(prefs.getString("articles", "[]"));
         if (sitesArr.length() == 0) return;
-        Set<String> known = new HashSet<>();
-        for (int i = 0; i < articlesArr.length(); i++) known.add(articlesArr.getJSONObject(i).optString("link"));
+        Map<String, JSONObject> byLink = new LinkedHashMap<>();
+        for (int i = 0; i < articlesArr.length(); i++) {
+            JSONObject o = articlesArr.getJSONObject(i);
+            byLink.put(o.optString("link"), o);
+        }
 
         List<JSONObject> fresh = new ArrayList<>();
+        boolean anySuccess = false;
         for (int i = 0; i < sitesArr.length(); i++) {
             JSONObject o = sitesArr.getJSONObject(i);
             Engine.Site site = new Engine.Site(o.optString("name"), o.optString("page"),
                 o.optString("feed"), o.optBoolean("scrape"));
+            site.wordpress = o.optBoolean("wp");
             try {
-                for (Engine.Article a : Engine.refresh(site)) {
-                    if (known.contains(a.link)) continue;
-                    known.add(a.link);
-                    fresh.add(new JSONObject()
-                        .put("site", a.site).put("title", a.title).put("link", a.link)
-                        .put("summary", a.summary).put("date", a.date)
-                        .put("favorite", false).put("read", false).put("saved", false)
-                        .put("image", a.image).put("body", ""));
+                List<Engine.Article> articles = Engine.refresh(site);
+                anySuccess = true;
+                o.put("wp", site.wordpress);
+                o.put("updated", System.currentTimeMillis());
+                for (Engine.Article a : articles) {
+                    JSONObject old = byLink.get(a.link);
+                    if (old == null) {
+                        JSONObject created = new JSONObject()
+                            .put("site", a.site).put("title", a.title).put("link", a.link)
+                            .put("summary", a.summary).put("date", a.date)
+                            .put("favorite", false).put("read", false).put("saved", false)
+                            .put("image", a.image).put("body", "");
+                        byLink.put(a.link, created);
+                        fresh.add(created);
+                    } else {
+                        // Atualiza dados sem mexer em lida/favorita/salva.
+                        old.put("title", a.title);
+                        if (!a.summary.isEmpty()) old.put("summary", a.summary);
+                        if (!a.date.isEmpty()) old.put("date", a.date);
+                        if (old.optString("image").isEmpty() && !a.image.isEmpty())
+                            old.put("image", a.image);
+                    }
                 }
             } catch (Exception ignored) {}
         }
-        if (fresh.isEmpty()) return;
-        // Novas primeiro, guardadas depois (teto de 600).
+        if (!anySuccess) return;
+        List<JSONObject> all = new ArrayList<>(byLink.values());
+        // Não lidas em cima, já lidas no fim; dentro de cada grupo, mais novas primeiro.
+        all.sort((a, b) -> {
+            boolean ra = a.optBoolean("read"), rb = b.optBoolean("read");
+            if (ra != rb) return ra ? 1 : -1;
+            long da = Engine.dateMillis(a.optString("date"));
+            long db = Engine.dateMillis(b.optString("date"));
+            return da == db ? 0 : (da > db ? -1 : 1);
+        });
+        if (all.size() > 8000) {
+            List<JSONObject> keep = new ArrayList<>();
+            for (JSONObject o : all) if (o.optBoolean("favorite") || o.optBoolean("saved")) keep.add(o);
+            for (JSONObject o : all) {
+                if (keep.size() >= 8000) break;
+                if (!o.optBoolean("favorite") && !o.optBoolean("saved")) keep.add(o);
+            }
+            all = keep;
+        }
         JSONArray merged = new JSONArray();
-        for (JSONObject o : fresh) merged.put(o);
-        for (int i = 0; i < articlesArr.length() && merged.length() < 600; i++) merged.put(articlesArr.get(i));
+        for (JSONObject o : all) merged.put(o);
         prefs.edit().putString("articles", merged.toString())
+            .putString("sites", sitesArr.toString())
             .putLong("last_refresh", System.currentTimeMillis()).apply();
+        if (fresh.isEmpty()) return;
         notify(context, fresh.size(), fresh.get(0).optString("title"));
     }
 

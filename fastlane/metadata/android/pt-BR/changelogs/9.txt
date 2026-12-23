@@ -1,0 +1,1 @@
+Sites sem feed (como o Mais Fé) agora puxam todas as notícias direto do site, até 500 mais recentes, com resumo, foto e horário real. Atualização automática ao abrir e a cada 30 minutos. Notícias não lidas em cima e já lidas no fim da fila, em todas as listas.
