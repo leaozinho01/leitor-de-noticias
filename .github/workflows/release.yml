@@ -2,6 +2,7 @@ name: Compilar e publicar
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: write
@@ -26,19 +27,51 @@ jobs:
           git add fastlane/metadata/android/pt-BR/images app/src/main/res/mipmap-mdpi app/src/main/res/mipmap-hdpi app/src/main/res/mipmap-xhdpi app/src/main/res/mipmap-xxhdpi app/src/main/res/mipmap-xxxhdpi
           if ! git diff --cached --quiet; then
             git commit -m "Adicionar ícone e capturas [skip ci]"
-            git push
+            git push origin HEAD:main
           fi
       - name: Compilar APK
         run: bash ./build-apk.sh
-      - name: Publicar versão 3.1.0
+      - name: Ler a versão do app
+        id: versao
+        run: |
+          VERSION="$(sed -n "s/.*versionName[[:space:]]*'\([^']*\)'.*/\1/p" app/build.gradle | head -n 1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::Não foi possível ler versionName de app/build.gradle"
+            exit 1
+          fi
+          APK="LeitorDeNoticias-$VERSION.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK esperado não encontrado: $APK (a versão do build-apk.sh pode divergir do versionName)"
+            ls -la ./*.apk || true
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "Versão do app: $VERSION — APK: $APK"
+      - name: Guardar o APK compilado
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeitorDeNoticias-${{ steps.versao.outputs.version }}
+          path: ${{ steps.versao.outputs.apk }}
+          if-no-files-found: error
+      # Em push na main o trabalho termina aqui: apenas compila e verifica.
+      # A release só é publicada quando uma tag v* é criada.
+      - name: Publicar release da tag
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.versao.outputs.version }}
+          APK: ${{ steps.versao.outputs.apk }}
         run: |
-          if gh release view v3.1.0 >/dev/null 2>&1; then
-            gh release upload v3.1.0 LeitorDeNoticias-3.1.0.apk --clobber
-          else
-            gh release create v3.1.0 LeitorDeNoticias-3.1.0.apk \
-              --target "$(git rev-parse HEAD)" \
-              --title "Leitor de Notícias 3.1.0" \
-              --notes "Qualquer site, imagens das notícias, fonte com link original, apresentação, notificações, atualização automática, modo escuro, ouvir, resumo, favoritar e compartilhar."
+          TAG="$GITHUB_REF_NAME"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::A tag $TAG não confere com o versionName $VERSION de app/build.gradle"
+            exit 1
           fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "A release $TAG já existe; nada será republicado nem substituído."
+            exit 0
+          fi
+          gh release create "$TAG" "$APK" \
+            --title "Leitor de Notícias $VERSION" \
+            --notes "APK compilado automaticamente pelo GitHub Actions a partir da tag $TAG. Atenção: não há chave de assinatura de produção configurada nos segredos do repositório, então o APK é assinado com a chave de depuração (debug) gerada pelo build-apk.sh. Ele não substitui um APK oficial assinado com a chave de produção e pode não atualizar por cima de uma instalação assinada com outra chave."
