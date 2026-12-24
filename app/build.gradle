@@ -6,8 +6,8 @@ android {
         applicationId 'br.com.leaozinho01.leitornoticias'
         minSdk 21
         targetSdk 34
-        versionCode 9
-        versionName '3.2.0'
+        versionCode 10
+        versionName '3.3.0'
     }
     buildTypes { release { minifyEnabled false } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }

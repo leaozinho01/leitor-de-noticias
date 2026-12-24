@@ -1,0 +1,1 @@
+Atualização só em segundo plano, sem interromper a leitura. Abrir uma notícia não marca mais como lida: ela entra em Continuar lendo, com a porcentagem de onde você parou, e só sai de lá quando você confirma que terminou de ler.

@@ -33,6 +33,9 @@ public final class Engine {
     public static final class Article {
         public String site, title, link, summary, date, image, body;
         public boolean favorite, read, saved;
+        public boolean started;      // começou a ler e ainda não confirmou que terminou
+        public double progress;      // 0 a 1: ponto onde parou na leitura
+        public long openedAt;        // última abertura (ordena o Continuar lendo)
         public Article(String s,String t,String l,String sum,String d){site=s;title=t;link=l;summary=sum;date=d;image="";body="";}
     }
 
@@ -48,7 +51,7 @@ public final class Engine {
             HttpURLConnection c = (HttpURLConnection) new URL(current).openConnection();
             c.setConnectTimeout(15000); c.setReadTimeout(20000);
             c.setInstanceFollowRedirects(false);
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) LeitorDeNoticias/3.2");
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) LeitorDeNoticias/3.3");
         c.setRequestProperty("Accept", "text/html,application/json,application/rss+xml,application/atom+xml,application/xml;q=0.9,*/*;q=0.8");
         c.setRequestProperty("Accept-Encoding", "gzip");
             int code = c.getResponseCode();

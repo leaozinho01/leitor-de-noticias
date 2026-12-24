@@ -106,6 +106,7 @@ public class MainActivity extends Activity {
     private String query = "";
     private int savedTab = 0;          // 0 Favoritos, 1 Ler depois
     private Engine.Article reading;    // notícia aberta (null = lista)
+    private boolean confirmFinish = false; // aguardando confirmação do "Terminei de ler"
     private String editingSite;        // nome do site em edição
     private String removingSite;
     private String addError = "";
@@ -190,7 +191,7 @@ public class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (overlay.getVisibility() == View.VISIBLE) return;
-        if (reading != null) { stopSpeech(); reading = null; render(); return; }
+        if (reading != null) { continueLater(); return; }
         super.onBackPressed();
     }
 
@@ -233,6 +234,9 @@ public class MainActivity extends Activity {
                 a.favorite = o.optBoolean("favorite");
                 a.read = o.optBoolean("read");
                 a.saved = o.optBoolean("saved");
+                a.started = o.optBoolean("started");
+                a.progress = o.optDouble("progress", 0);
+                a.openedAt = o.optLong("opened");
                 a.image = o.optString("image");
                 a.body = o.optString("body");
                 articles.add(a);
@@ -251,7 +255,8 @@ public class MainActivity extends Activity {
             for (Engine.Article a : articles) aa.put(new JSONObject()
                 .put("site", a.site).put("title", a.title).put("link", a.link)
                 .put("summary", a.summary).put("date", a.date).put("favorite", a.favorite)
-                .put("read", a.read).put("saved", a.saved).put("image", a.image).put("body", a.body));
+                .put("read", a.read).put("saved", a.saved).put("image", a.image).put("body", a.body)
+                    .put("started", a.started).put("progress", a.progress).put("opened", a.openedAt));
             prefs.edit().putString("sites", sa.toString()).putString("articles", aa.toString()).apply();
         } catch (Exception ignored) {}
     }
@@ -264,8 +269,9 @@ public class MainActivity extends Activity {
         for (Engine.Article f : fresh) {
             Engine.Article old = byLink.get(f.link);
             if (old == null) { byLink.put(f.link, f); added++; }
-            else {
-                // Atualiza os dados sem mexer em lida/favorita/salva/texto guardado.
+            else if (!old.read && !old.started) {
+                // Atualização em segundo plano só mexe em notícia não lida e
+                // não começada: nunca altera a que ele está lendo/continuando.
                 old.title = f.title;
                 if (!f.summary.isEmpty()) old.summary = f.summary;
                 if (!f.image.isEmpty() && old.image.isEmpty()) old.image = f.image;
@@ -278,10 +284,10 @@ public class MainActivity extends Activity {
             // Teto alto para caber todos os sites; saem primeiro as já lidas
             // mais antigas. Favoritas e salvas nunca são apagadas aqui.
             List<Engine.Article> keep = new ArrayList<>();
-            for (Engine.Article a : all) if (a.favorite || a.saved) keep.add(a);
+            for (Engine.Article a : all) if (a.favorite || a.saved || (a.started && !a.read)) keep.add(a);
             for (Engine.Article a : all) {
                 if (keep.size() >= 8000) break;
-                if (!a.favorite && !a.saved) keep.add(a);
+                if (!a.favorite && !a.saved && !(a.started && !a.read)) keep.add(a);
             }
             all = keep;
             Engine.sortArticles(all);
@@ -788,13 +794,31 @@ public class MainActivity extends Activity {
             markAll.setClickable(true);
             markAll.setOnClickListener(v -> {
                 for (Engine.Article a : articles) {
-                    if (filter.equals("Todas") || filter.equals("Não lidas") || a.site.equals(filter)) a.read = true;
+                    // Quem ele começou a ler fica em Continuar lendo até ele confirmar.
+                    if ((filter.equals("Todas") || filter.equals("Não lidas") || a.site.equals(filter))
+                            && !(a.started && !a.read)) a.read = true;
                 }
                 saveData(); render();
             });
             page.addView(markAll, lpWrap());
         }
         space(page, 8);
+
+        if (filter.equals("Todas") && query.isEmpty()) {
+            List<Engine.Article> continuing = continuingArticles();
+            if (!continuing.isEmpty()) {
+                page.addView(tv("Continuar lendo", 22, pal.text, true, true), lpWrap());
+                space(page, 4);
+                page.addView(tv("Notícias que você começou e ainda não terminou. Elas só saem daqui quando você confirma que terminou de ler.",
+                    14, pal.secondary, false, false), lpMatch());
+                space(page, 10);
+                for (Engine.Article a : continuing) {
+                    page.addView(continuingCard(a), lpMatch());
+                    space(page, 10);
+                }
+                space(page, 6);
+            }
+        }
 
         List<Engine.Article> visible = visibleArticles();
         if (sites.isEmpty()) {
@@ -857,6 +881,9 @@ public class MainActivity extends Activity {
         List<Engine.Article> out = new ArrayList<>();
         String q = query.trim().toLowerCase(new Locale("pt", "BR"));
         for (Engine.Article a : articles) {
+            // Começadas e não terminadas moram em Continuar lendo (sem duplicar);
+            // a busca ainda encontra, para ele recuperar qualquer uma.
+            if (q.isEmpty() && a.started && !a.read) continue;
             if (filter.equals("Não lidas") && a.read) continue;
             if (!filter.equals("Todas") && !filter.equals("Não lidas") && !a.site.equals(filter)) continue;
             if (!q.isEmpty() && !(a.title + " " + a.summary + " " + a.site)
@@ -898,7 +925,8 @@ public class MainActivity extends Activity {
     private TextView metaLine(Engine.Article a) {
         String when = relativeDate(a.date);
         String text = (a.read ? "" : "● ") + a.site.toUpperCase(new Locale("pt", "BR")) +
-            (when.isEmpty() ? "" : "  ·  " + when);
+            (when.isEmpty() ? "" : "  ·  " + when) +
+            (a.started && !a.read ? "  ·  lendo · " + progressPercent(a) + "%" : "");
         TextView meta = tv(text, 12, a.read ? pal.secondary : pal.accent, true, false);
         return meta;
     }
@@ -911,6 +939,43 @@ public class MainActivity extends Activity {
         if (diff >= 0 && diff < 3_600_000) return "há " + Math.max(1, diff / 60_000) + " min";
         if (diff >= 0 && diff < 86_400_000) return "há " + (diff / 3_600_000) + " h";
         return new SimpleDateFormat("d 'de' MMM, HH:mm", new Locale("pt", "BR")).format(new Date(when));
+    }
+
+    private LinearLayout continuingCard(Engine.Article a) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setBackground(shape(pal.surface, pal.border, 14));
+        card.addView(metaLine(a), lpWrap());
+        space(card, 4);
+        TextView title = tv(a.title, 18, pal.text, true, true);
+        title.setLineSpacing(0, 1.2f);
+        card.addView(title, lpMatch());
+        space(card, 10);
+        // Barra de progresso: onde ele parou.
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(shape(pal.surfaceAlt, 0, 999));
+        int pct = progressPercent(a);
+        View fill = new View(this);
+        fill.setBackground(shape(pal.accent, 0, 999));
+        track.addView(fill, new LinearLayout.LayoutParams(0, dp(8), Math.max(1, pct)));
+        View rest = new View(this);
+        track.addView(rest, new LinearLayout.LayoutParams(0, dp(8), Math.max(1, 100 - pct)));
+        card.addView(track, lpMatch());
+        space(card, 10);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(tv("Você parou em " + pct + "%", 14, pal.secondary, true, false),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView cont = pill("Continuar", pal.accent, pal.onAccent, 0);
+        cont.setOnClickListener(v -> openArticle(a));
+        row.addView(cont, lpWrap());
+        card.addView(row, lpMatch());
+        card.setClickable(true);
+        card.setOnClickListener(v -> openArticle(a));
+        return card;
     }
 
     private LinearLayout featuredCard(Engine.Article a) {
@@ -1006,10 +1071,60 @@ public class MainActivity extends Activity {
     }
 
     private void openArticle(Engine.Article a) {
-        a.read = true;
+        // Abrir NÃO marca como lida: entra em Continuar lendo e só sai de lá
+        // quando ele confirma em "Terminei de ler".
+        if (!a.read) { a.started = true; a.openedAt = System.currentTimeMillis(); }
+        confirmFinish = false;
         saveData();
         reading = a;
         render();
+    }
+
+    private int progressPercent(Engine.Article a) {
+        return (int) Math.round(Math.max(0, Math.min(1, a.progress)) * 100);
+    }
+
+    private List<Engine.Article> continuingArticles() {
+        List<Engine.Article> out = new ArrayList<>();
+        for (Engine.Article a : articles) if (a.started && !a.read) out.add(a);
+        java.util.Collections.sort(out, (x, y) -> Long.compare(y.openedAt, x.openedAt));
+        return out;
+    }
+
+    /** Fecha a notícia sem marcar lida: fica guardada em Continuar lendo. */
+    private void continueLater() {
+        stopSpeech();
+        Engine.Article a = reading;
+        reading = null;
+        confirmFinish = false;
+        saveData();
+        render();
+        if (a != null && a.started && !a.read)
+            toast("Guardada em Continuar lendo, em " + progressPercent(a) + "%");
+    }
+
+    /** Ele confirmou que terminou: marca lida (vai para o fim da fila). */
+    private void finishReading() {
+        stopSpeech();
+        Engine.Article a = reading;
+        if (a != null) { a.read = true; a.started = false; a.progress = 1; }
+        reading = null;
+        confirmFinish = false;
+        saveData();
+        render();
+        toast("Pronto! Você confirmou que terminou. A notícia saiu de Continuar lendo.");
+    }
+
+    /** Volta uma notícia já lida para Continuar lendo. */
+    private void backToContinuing(Engine.Article a) {
+        a.read = false;
+        a.started = true;
+        if (a.progress >= 1) a.progress = 0;
+        a.openedAt = System.currentTimeMillis();
+        confirmFinish = false;
+        saveData();
+        render();
+        toast("Voltou para Continuar lendo.");
     }
 
     private void shareArticle(Engine.Article a) {
@@ -1187,7 +1302,7 @@ public class MainActivity extends Activity {
         row2.setOrientation(LinearLayout.HORIZONTAL);
         TextView mark = pill("✓ Marcar lidas", pal.surfaceAlt, pal.text, 0);
         mark.setOnClickListener(v -> {
-            for (Engine.Article a : articles) if (a.site.equals(s.name)) a.read = true;
+            for (Engine.Article a : articles) if (a.site.equals(s.name) && !(a.started && !a.read)) a.read = true;
             saveData(); render();
         });
         row2.addView(mark, lpWrap());
@@ -1400,7 +1515,7 @@ public class MainActivity extends Activity {
         TextView back = tv("‹ Voltar", 16, pal.text, true, false);
         back.setPadding(dp(10), dp(10), dp(10), dp(10));
         back.setClickable(true);
-        back.setOnClickListener(v -> { stopSpeech(); reading = null; render(); });
+        back.setOnClickListener(v -> continueLater());
         bar.addView(back, lpWrap());
         View spacer = new View(this);
         bar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
@@ -1541,15 +1656,76 @@ public class MainActivity extends Activity {
         page.addView(sourceCard, lpMatch());
 
         space(page, 16);
-        TextView markUnread = pill(a.read ? "Marcar como não lida" : "Marcar como lida",
+        TextView markUnread = pill(a.read ? "Voltar para Continuar lendo" : "Terminei de ler",
             pal.surface, pal.text, pal.border);
-        markUnread.setOnClickListener(v -> { a.read = !a.read; saveData(); render(); });
+        markUnread.setOnClickListener(v -> {
+            if (a.read) backToContinuing(a);
+            else { confirmFinish = true; render(); }
+        });
         page.addView(markUnread, lpWrap());
         space(page, 40);
 
         ScrollView sv = scrollWith(page);
         screen.addView(sv, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // Guarda onde ele parou a cada rolagem e reabre no ponto exato.
+        sv.setOnScrollChangeListener((v, x, y, ox, oy) -> {
+            int max = page.getHeight() - sv.getHeight();
+            if (max > 0 && !a.read) {
+                a.progress = Math.max(0, Math.min(1, (double) y / max));
+                saveDataSoon();
+            }
+        });
+        if (!a.read && a.progress > 0) {
+            sv.post(() -> {
+                int max = page.getHeight() - sv.getHeight();
+                if (max > 0) sv.scrollTo(0, (int) Math.round(a.progress * max));
+            });
+        }
+
+        // Barra fixa embaixo: continuar depois ou confirmar que terminou.
+        View bottomDivider = new View(this);
+        bottomDivider.setBackgroundColor(pal.border);
+        screen.addView(bottomDivider, lp(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1) / 2)));
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.CENTER_VERTICAL);
+        bottom.setBackgroundColor(pal.surface);
+        bottom.setPadding(dp(12), dp(10), dp(12), dp(12));
+        if (a.read) {
+            TextView back2 = pill("Voltar para Continuar lendo", pal.accent, pal.onAccent, 0);
+            back2.setTextSize(15);
+            back2.setOnClickListener(v -> backToContinuing(a));
+            bottom.addView(back2, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        } else if (confirmFinish) {
+            TextView cancel = pill("Ainda não terminei", pal.surface, pal.text, pal.border);
+            cancel.setTextSize(15);
+            cancel.setOnClickListener(v -> { confirmFinish = false; render(); });
+            bottom.addView(cancel, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView confirm = pill("Confirmar que terminei de ler", pal.accent, pal.onAccent, 0);
+            confirm.setTextSize(15);
+            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            cl.leftMargin = dp(8);
+            confirm.setOnClickListener(v -> finishReading());
+            bottom.addView(confirm, cl);
+        } else {
+            TextView later = pill("Continuar depois", pal.surface, pal.text, pal.border);
+            later.setTextSize(15);
+            later.setOnClickListener(v -> continueLater());
+            bottom.addView(later, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView done = pill("Terminei de ler", pal.accent, pal.onAccent, 0);
+            done.setTextSize(15);
+            LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            dl.leftMargin = dp(8);
+            done.setOnClickListener(v -> { confirmFinish = true; render(); });
+            bottom.addView(done, dl);
+        }
+        screen.addView(bottom, lpMatch());
         return screen;
     }
 
@@ -1676,6 +1852,10 @@ public class MainActivity extends Activity {
                     prefs.edit().putLong("last_refresh", System.currentTimeMillis()).apply();
                 }
                 saveData();
+                // Atualização em segundo plano nunca interrompe a leitura:
+                // com uma notícia aberta, nada é redesenhado nem fechado;
+                // as notícias novas aparecem quando ele fechar a que está lendo.
+                if (reading != null) return;
                 if (announce) {
                     if (added > 0) toast(added + " notícias novas chegaram!");
                     else if (totalFailed == snapshot.size()) toast("Os sites não responderam agora. As notícias guardadas continuam aqui.");

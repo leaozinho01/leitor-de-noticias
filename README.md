@@ -10,6 +10,18 @@ rastreamento e sem bibliotecas proprietárias — Java puro.
 
 Compilar: `./build-apk.sh` (JDK 17 + Android SDK 34) ou Gradle.
 
+## Versão 3.3.0 (23/12/2026)
+
+- Atualização só em segundo plano: nunca interrompe, fecha ou troca a
+  notícia que está sendo lida; as notícias novas aparecem ao fechar a
+  notícia aberta, e a atualização só mexe em notícias não lidas e não
+  começadas.
+- Abrir uma notícia não marca mais como lida: ela entra em "Continuar
+  lendo", com a porcentagem de onde parou e botão Continuar que reabre no
+  ponto exato. Só sai de lá quando ele confirma em "Terminei de ler"
+  (com confirmação); "Continuar depois" guarda sem marcar lida, e uma
+  notícia já lida pode voltar para Continuar lendo.
+
 ## Versão 3.2.0 (23/12/2026)
 
 - Sites sem feed: ao adicionar pelo endereço, o aplicativo já puxa todas as

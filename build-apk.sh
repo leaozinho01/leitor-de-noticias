@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 [ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 BT="$SDK/build-tools/34.0.0"
+[ -d "$BT" ] || BT="$SDK/build-tools/android-14"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 OUT="build"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
@@ -14,7 +15,7 @@ sed 's|<manifest |<manifest package="br.com.leaozinho01.leitornoticias" |' \
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$OUT/AndroidManifest.xml" --java "$OUT/gen" \
   --min-sdk-version 21 --target-sdk-version 34 \
-  --version-code 8 --version-name 3.1.0 "$OUT/res.zip"
+  --version-code 10 --version-name 3.3.0 "$OUT/res.zip"
 find app/src/main/java "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
 javac -encoding UTF-8 -source 17 -target 17 -classpath "$ANDROID_JAR" -d "$OUT/classes" @"$OUT/sources.txt"
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 21 --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
@@ -26,5 +27,5 @@ if [ ! -f "debug.keystore" ]; then
     -dname "CN=Android Debug,O=Android,C=BR" >/dev/null 2>&1
 fi
 "$BT/apksigner" sign --ks "debug.keystore" --ks-pass pass:android \
-  --key-pass pass:android --out "LeitorDeNoticias-3.1.0.apk" "$OUT/aligned.apk"
-echo "APK pronto: LeitorDeNoticias-3.1.0.apk"
+  --key-pass pass:android --out "LeitorDeNoticias-3.3.0.apk" "$OUT/aligned.apk"
+echo "APK pronto: LeitorDeNoticias-3.3.0.apk"

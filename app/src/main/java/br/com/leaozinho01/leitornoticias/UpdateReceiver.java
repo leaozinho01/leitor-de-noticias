@@ -64,11 +64,13 @@ public class UpdateReceiver extends BroadcastReceiver {
                             .put("site", a.site).put("title", a.title).put("link", a.link)
                             .put("summary", a.summary).put("date", a.date)
                             .put("favorite", false).put("read", false).put("saved", false)
-                            .put("image", a.image).put("body", "");
+                            .put("image", a.image).put("body", "")
+                            .put("started", false).put("progress", 0).put("opened", 0);
                         byLink.put(a.link, created);
                         fresh.add(created);
-                    } else {
-                        // Atualiza dados sem mexer em lida/favorita/salva.
+                    } else if (!old.optBoolean("read") && !old.optBoolean("started")) {
+                        // Segundo plano só mexe em não lida e não começada:
+                        // nunca altera a notícia que ele está lendo/continuando.
                         old.put("title", a.title);
                         if (!a.summary.isEmpty()) old.put("summary", a.summary);
                         if (!a.date.isEmpty()) old.put("date", a.date);
@@ -90,10 +92,10 @@ public class UpdateReceiver extends BroadcastReceiver {
         });
         if (all.size() > 8000) {
             List<JSONObject> keep = new ArrayList<>();
-            for (JSONObject o : all) if (o.optBoolean("favorite") || o.optBoolean("saved")) keep.add(o);
+            for (JSONObject o : all) if (o.optBoolean("favorite") || o.optBoolean("saved") || (o.optBoolean("started") && !o.optBoolean("read"))) keep.add(o);
             for (JSONObject o : all) {
                 if (keep.size() >= 8000) break;
-                if (!o.optBoolean("favorite") && !o.optBoolean("saved")) keep.add(o);
+                if (!o.optBoolean("favorite") && !o.optBoolean("saved") && !(o.optBoolean("started") && !o.optBoolean("read"))) keep.add(o);
             }
             all = keep;
         }
